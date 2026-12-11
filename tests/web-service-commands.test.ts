@@ -94,6 +94,10 @@ test("web-service-commands before_agent_start", async (t) => {
             sections.ddev_web_container.includes("Run tools directly without prefixing with `ssh web` or `ddev exec`."),
             "expected section to instruct running tools directly"
         );
+        assert.ok(
+            sections.ddev_web_container.includes("Share data between `pi` and `web` tools via `/var/www/html` or stdin/stdout (`/tmp` is unshared)."),
+            "expected section to document shared filesystem boundary"
+        );
     });
 
     await t.test("is idempotent and produces zero section diff across turns", async () => {
