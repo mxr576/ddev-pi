@@ -7,49 +7,49 @@ This document provides a visual and narrative overview of the `ddev-pi` add-on's
 The following diagram illustrates the key components, boundaries, and data flows within the DDEV Pi environment.
 
 ```
-+-----------------------------------------------------------------------------------------+
-| OUTSIDE SYSTEM BOUNDARY: Host Environment & Public Network                              |
-|                                                                                         |
-|  +--------------------+      +--------------------+      +---------------------------+  |
-|  | Host User Terminal |      | Host Sensitive SSH |      | External LLM Provider APIs|  |
-|  | (Runs "ddev pi")   |      | (e.g., ~/.ssh)     |      | (OpenAI, Anthropic, etc.) |  |
-|  +---------+----------+      +---------+----------+      +-------------+-------------+  |
-|            |                           |                               ^                |
-|            |                           | (EXPLICITLY BLOCKED)          | (Outbound only |
-|            |                           v                               | if configured) |
-| . . . . . .|. . . . . . . . . . . . . .X. . . . . . . . . . . . . . . .|. . . . . . . . |
-|            | (ddev exec wrapper)                                       |                |
-|            v                                                           v                |
-| +-------------------------------------------------------------------------------------+ |
-| | INSIDE SYSTEM BOUNDARY: Containerized Stack (DDEV Environment)                      | |
-| |                                                                                     | |
-| |  +-------------------------------------------------------------------------------+  | |
-| |  | Pi Sidecar Container (ddev-${DDEV_SITENAME}-pi)                               |  | |
-| |  |                                                                               |  | |
-| |  |   +-----------------------+              +--------------------------------+   |  | |
-| |  |   |  Pi Coding Agent CLI  |<------------>| Home Dir: /home/pi (Volume)    |   |  | |
-| |  |   |  (pi/tools running)   |              | - .pi/ (Agent state & cache)   |   |  | |
-| |  |   +-----------+-----------+              | - .pi/agent (Global extensions)|   |  | |
-| |  |               |                          +--------------------------------+   |  | |
-| |  |               v                                                               |  | |
-| |  |   +-----------------------+                                                   |  | |
-| |  |   | Extensibility Seams   |                                                   |  | |
-| |  |   | - build.d/ (Packages) |                                                   |  | |
-| |  |   | - entrypoint.d/ (Hooks)                                                   |  | |
-| |  |   | - bashrc.d/ (Shell)   |                                                   |  | |
-| |  |   +-----------------------+                                                   |  | |
-| |  +---------------+---------------------------------------------------------------+  | |
-| |                  |                                    ^                             | |
-| |                  | (Direct Access)                    | (DDEV Private Network       | |
-| |                  v                                    |  via trebormc/ddev-ai-ssh)  | |
-| |  +---------------+--------------------------+         v                             | |
-| |  | Project Workspace Root (/var/www/html)   |      +------------------------------+  | |
-| |  | - Application Source Code (Read/Write)   |      | Web Container                |  | |
-| |  | - .pi/ Directory (Shared configuration & |      | (Web server, PHP, Database,  |  | |
-| |  |   project-specific extensions)           |      |  Drush, etc.)                |  | |
-| |  +------------------------------------------+      +------------------------------+  | |
-| +-------------------------------------------------------------------------------------+ |
-+-----------------------------------------------------------------------------------------+
++-------------------------------------------------------------------------+
+| OUTSIDE SYSTEM BOUNDARY: Host Environment & Public Network              |
+|                                                                         |
+| +-------------------+  +---------------------+  +---------------------+ |
+| | Host Terminal     |  | Host Sensitive SSH  |  | External LLM APIs   | |
+| | (Runs "ddev pi")  |  | (e.g., ~/.ssh)      |  | (OpenAI, Anthropic) | |
+| +---------+---------+  +----------+----------+  +----------+----------+ |
+|           |                       |                        ^            |
+|           |                       | (BLOCKED)              | (Outbound  |
+|           |                       v                        |  if set)   |
+| - - - - - | - - - - - - - - - - - X - - - - - - - - - - - -|- - - - - - |
+|           | (ddev exec wrapper)                            |            |
+|           v                                                v            |
+| +---------------------------------------------------------------------+ |
+| | INSIDE SYSTEM BOUNDARY: Containerized Stack (DDEV Environment)      | |
+| |                                                                     | |
+| | +-----------------------------------------------------------------+ | |
+| | | Pi Sidecar Container (ddev-${DDEV_SITENAME}-pi)                 | | |
+| | |                                                                 | | |
+| | |  +-------------------------+    +----------------------------+  | | |
+| | |  | Pi Coding Agent CLI     |<-->| /home/pi (Docker Volume)   |  | | |
+| | |  | (pi + web proxy shims)  |    | - .pi/ (state & cache)     |  | | |
+| | |  | - .ddev/pi/web-tools    |    | - .pi/agent (global ext.)  |  | | |
+| | |  +------------+------------+    +----------------------------+  | | |
+| | |               |                                                 | | |
+| | |               v                                                 | | |
+| | |  +-------------------------+    +----------------------------+  | | |
+| | |  | Extensibility Seams     |    | Web Proxy (ddev-web-proxy) |  | | |
+| | |  | - build.d/              |    | - Built-in & custom shims  |  | | |
+| | |  | - entrypoint.d/         |    +-------------+--------------+  | | |
+| | |  | - bashrc.d/             |                  |                 | | |
+| | |  +-------------------------+                  |                 | | |
+| | +---------------+-------------------------------|-----------------+ | |
+| |                 |                               | (SSH bridge via   | |
+| |                 | (Read/Write)                  |  ddev-ai-ssh)     | |
+| |                 v                               v                   | |
+| | +---------------+------------------+   +--------------------------+ | |
+| | | Workspace (/var/www/html)        |   | Web Container            | | |
+| | | - App source code                |   | (PHP, vendor/bin/, DB,   | | |
+| | | - .pi/ & .ddev/pi/web-tools      |   |  web server, custom CLI) | | |
+| | +----------------------------------+   +--------------------------+ | |
+| +---------------------------------------------------------------------+ |
++-------------------------------------------------------------------------+
 ```
 
 ## Boundary Breakdown
@@ -57,10 +57,10 @@ The following diagram illustrates the key components, boundaries, and data flows
 ### What is INSIDE the boundary?
 *   **`pi` Container Sandbox:** An isolated, non-privileged sidecar container (`ddev-${DDEV_SITENAME}-pi`).
 *   **Workspace `/var/www/html`:** Mounted from the host project root, giving the agent read/write access to the codebase.
-*   **Project Config `.pi/`:** Located in the workspace, this directory holds VCS-committed settings and extensions shared across the team.
+*   **Project Config `.pi/` & `.ddev/pi/web-tools`:** Located in the workspace, holding VCS-committed settings, project extensions, and declarative custom web tool registrations shared across the team.
 *   **Named Docker Volume `pi-agent`:** A persistent, project-specific volume that stores local user state, command history, and global extensions inside `/home/pi/.pi`. It is isolated from the host.
-*   **Extensibility Seams:** `build.d/`, `entrypoint.d/`, and `bashrc.d/` directories provide hooks for customizing the container at different lifecycle stages.
-*   **Private Container Network:** Enables secure communication between the `pi` container and other DDEV services (like the `web` container) via a pre-configured SSH bridge.
+*   **Extensibility Seams:** `build.d/`, `entrypoint.d/`, and `bashrc.d/` directories provide hooks for customizing the container at different lifecycle stages (including creating `ddev-web-proxy` shims on startup).
+*   **Private Container Network & Web Tool Proxy:** Enables secure communication between the `pi` container and the `web` container via a pre-configured SSH bridge (`trebormc/ddev-ai-ssh`). `ddev-web-proxy` forwards built-in and project-declared custom web tools over this bridge, resolving `vendor/bin/<tool>` in the working directory or falling back to `$PATH` inside `web` while preserving working directory, exit codes, and caller environment overrides.
 
 ### What is OUTSIDE the boundary?
 *   **Host-Level Sensitive Directories:** Host directories like `~/.ssh` and the global `~/.pi` are explicitly **not** mounted to ensure strict credential and state isolation.

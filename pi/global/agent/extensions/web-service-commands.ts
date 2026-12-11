@@ -1,21 +1,47 @@
 //#ddev-generated
+import * as fs from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
 
 // Tools forwarded to the DDEV web container via /usr/local/bin system shims.
-const WEB_TOOLS = ["php", "composer", "drush", "phpunit", "phpstan", "phpcs", "phpcbf", "behat", "yarn", "npm"] as const;
+const BUILTIN_WEB_TOOLS = ["php", "composer", "drush", "phpunit", "phpstan", "phpcs", "phpcbf", "behat", "yarn", "npm"] as const;
+
+const DEFAULT_WEB_TOOLS_FILE = "/var/www/html/.ddev/pi/web-tools";
+const VALID_TOOL_NAME = /^[a-zA-Z0-9_-]+$/;
 
 // Optional leading `VAR=val` assignments before the tool invocation.
 const ENV_PREFIX = `(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\\S*)\\s+)*`;
 
-// Pattern matching any web tool invocation, bare or prefixed with (./)vendor/bin/
-const WEB_TOOL_PATTERN = new RegExp(
-  `^(${ENV_PREFIX})(?:\\./)?(?:vendor/bin/)?(${WEB_TOOLS.join("|")})\\b`
-);
+function loadWebTools(): string[] {
+  const tools = new Set<string>(BUILTIN_WEB_TOOLS);
+  const manifestPath = process.env.PI_WEB_TOOLS_FILE || DEFAULT_WEB_TOOLS_FILE;
+
+  try {
+    const content = fs.readFileSync(manifestPath, "utf-8");
+    for (const rawLine of content.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith("#")) continue;
+      if (!VALID_TOOL_NAME.test(line)) continue;
+      tools.add(line);
+    }
+  } catch {
+    // Missing or unreadable manifest file is treated as no custom tools.
+  }
+
+  return Array.from(tools);
+}
 
 export default function (pi: ExtensionAPI) {
+  const webTools = loadWebTools();
+  // Sort longest-first so hyphenated custom tools (e.g. php-cs-fixer) match before shorter prefixes (e.g. php).
+  const sortedToolsForPattern = [...webTools].sort((a, b) => b.length - a.length);
+  // Pattern matching any web tool invocation, bare or prefixed with (./)vendor/bin/
+  const webToolPattern = new RegExp(
+    `^(${ENV_PREFIX})(?:\\./)?(?:vendor/bin/)?(${sortedToolsForPattern.join("|")})(?![a-zA-Z0-9_-])`
+  );
+
   pi.on("before_agent_start", async (event) => {
-    const toolList = WEB_TOOLS.map((t) => `\`${t}\``).join(", ");
+    const toolList = webTools.map((t) => `\`${t}\``).join(", ");
 
     event.systemPromptOptions.sections.ddev_web_container =
       `The following tools automatically execute in the DDEV web container: ${toolList}.\n` +
@@ -31,7 +57,7 @@ export default function (pi: ExtensionAPI) {
     const originalCmd = event.input.command;
     if (originalCmd.startsWith("ssh web")) return;
 
-    const match = originalCmd.match(WEB_TOOL_PATTERN);
+    const match = originalCmd.match(webToolPattern);
     if (!match) return;
 
     const envPrefix = match[1];

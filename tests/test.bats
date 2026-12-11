@@ -56,6 +56,13 @@ setup() {
 
 teardown() {
   set -eu -o pipefail
+  if [ -f "${BATS_TEST_TMPDIR}/cleanup_custom_web_tools" ]; then
+    rm -f "${TESTDIR}/.ddev/pi/web-tools"
+    rm -f "${TESTDIR}/.ddev/pi/entrypoint.d/50-custom-web-tools.sh"
+    rm -rf "${TESTDIR}/vendor/bin"
+    ddev exec --service pi rm -f /home/pi/.local/bin/custom-vendor-tool /home/pi/.local/bin/custom-path-tool >/dev/null 2>&1 || true
+    ddev exec --service web sudo rm -f /usr/local/bin/custom-path-tool >/dev/null 2>&1 || true
+  fi
   if [ -f "${BATS_TEST_TMPDIR}/iso_projname" ]; then
     local iso_proj
     iso_proj="$(cat "${BATS_TEST_TMPDIR}/iso_projname")"
@@ -381,18 +388,23 @@ EOF
   rm -rf "${TESTDIR}/pi-test-extension"
 }
 
-@test "web-service-commands extension: unit and E2E tests" {
+@test "web-service-commands extension and proxy: unit and E2E tests" {
   set -eu -o pipefail
-  echo "# Testing web-service-commands extension with project ${SHARED_PROJNAME}" >&3
+  echo "# Testing web-service-commands extension and ddev-web-proxy with project ${SHARED_PROJNAME}" >&3
 
   ensure_shared_pi
 
   # Stage unit and E2E tests in the project root (mounted at /var/www/html)
-  mkdir -p "${TESTDIR}/_pi_test/tests"
+  mkdir -p "${TESTDIR}/_pi_test/tests" "${TESTDIR}/_pi_test/pi"
+  cp "${DIR}/pi/ddev-web-proxy" "${TESTDIR}/_pi_test/pi/"
+  cp "${DIR}/tests/ddev-web-proxy.test.ts" "${TESTDIR}/_pi_test/tests/"
   cp "${DIR}/tests/web-service-commands.test.ts" "${TESTDIR}/_pi_test/tests/"
   cp "${DIR}/tests/web-service-commands.e2e.test.ts" "${TESTDIR}/_pi_test/tests/"
 
-  # Run unit and E2E tests against the installed extension inside the pi container
+  # Run proxy unit tests and extension unit + E2E tests inside the pi container
+  run ddev exec --service pi node /var/www/html/_pi_test/tests/ddev-web-proxy.test.ts
+  assert_success
+
   run ddev exec --service pi bash -c 'PI_WEB_SERVICE_COMMANDS_EXTENSION_PATH=/home/pi/.pi/agent/extensions/web-service-commands.ts node /var/www/html/_pi_test/tests/web-service-commands.test.ts'
   assert_success
 
@@ -629,6 +641,90 @@ EOF
   rm -f "${ENTRYPOINT_D_DIR}/60-failing.sh"
   assert_success
   assert_output --partial "WARNING: 60-failing.sh exited with a non-zero status"
+}
+
+@test "custom web tools: declarative registration via .ddev/pi/web-tools and entrypoint.d/" {
+  set -eu -o pipefail
+  echo "# Testing declarative custom web tool registration with project ${SHARED_PROJNAME}" >&3
+
+  ensure_shared_pi
+
+  touch "${BATS_TEST_TMPDIR}/cleanup_custom_web_tools"
+
+  # 1. Declare custom tools in .ddev/pi/web-tools (including comments, blank lines, and whitespace).
+  cat << 'EOF' > "${TESTDIR}/.ddev/pi/web-tools"
+# Custom project web tools
+custom-vendor-tool
+
+  custom-path-tool
+EOF
+
+  # 2. Provision shims in pi via .ddev/pi/entrypoint.d/.
+  ENTRYPOINT_D_DIR="${TESTDIR}/.ddev/pi/entrypoint.d"
+  mkdir -p "${ENTRYPOINT_D_DIR}"
+  cat << 'EOF' > "${ENTRYPOINT_D_DIR}/50-custom-web-tools.sh"
+#!/usr/bin/env bash
+mkdir -p "${HOME}/.local/bin"
+ln -sf /usr/local/bin/ddev-web-proxy "${HOME}/.local/bin/custom-vendor-tool"
+ln -sf /usr/local/bin/ddev-web-proxy "${HOME}/.local/bin/custom-path-tool"
+EOF
+  chmod +x "${ENTRYPOINT_D_DIR}/50-custom-web-tools.sh"
+
+  write_custom_tool_stub() {
+    local prefix="$1"
+    local exit_code="$2"
+    cat <<EOF
+#!/usr/bin/env bash
+if [ "\${1:-}" = "--fail" ]; then
+  echo "${prefix}-fail-stderr" >&2
+  exit ${exit_code}
+fi
+echo "${prefix}-stdout:\${1:-}:env=\${CUSTOM_TOOL_VAR:-unset}:host=\$(hostname)"
+echo "${prefix}-stderr-msg" >&2
+EOF
+  }
+
+  # 3a. Provision a vendor/bin/<tool> binary in the shared project directory.
+  mkdir -p "${TESTDIR}/vendor/bin"
+  write_custom_tool_stub "vendor" 42 > "${TESTDIR}/vendor/bin/custom-vendor-tool"
+  chmod +x "${TESTDIR}/vendor/bin/custom-vendor-tool"
+
+  # 3b. Provision a system $PATH binary inside the web container.
+  write_custom_tool_stub "path" 7 | ddev exec --service web bash -c '
+    sudo tee /usr/local/bin/custom-path-tool >/dev/null && sudo chmod +x /usr/local/bin/custom-path-tool
+  '
+
+  # 4. Restart pi so entrypoint.d/ creates the shims.
+  restart_pi
+
+  # Capture web container hostname to prove execution happens in web, not pi.
+  WEB_HOST="$(ddev exec --service web hostname | tr -d '\r\n')"
+
+  # Verify shims are on $PATH in pi.
+  run ddev exec --service pi which custom-vendor-tool custom-path-tool
+  assert_success
+
+  # 5. Verify vendor/bin/<tool> execution in web, stdout/stderr, and env var forwarding.
+  run ddev exec --service pi bash -c 'CUSTOM_TOOL_VAR="from-vendor-caller" custom-vendor-tool hello'
+  assert_success
+  assert_output --partial "vendor-stdout:hello:env=from-vendor-caller:host=${WEB_HOST}"
+  assert_output --partial "vendor-stderr-msg"
+
+  # Verify non-zero exit code preservation for vendor/bin/<tool>.
+  run ddev exec --service pi custom-vendor-tool --fail
+  assert_failure 42
+  assert_output --partial "vendor-fail-stderr"
+
+  # 6. Verify $PATH fallback tool execution in web, stdout/stderr, and env var forwarding.
+  run ddev exec --service pi bash -c 'CUSTOM_TOOL_VAR="from-path-caller" custom-path-tool world'
+  assert_success
+  assert_output --partial "path-stdout:world:env=from-path-caller:host=${WEB_HOST}"
+  assert_output --partial "path-stderr-msg"
+
+  # Verify non-zero exit code preservation for $PATH tool.
+  run ddev exec --service pi custom-path-tool --fail
+  assert_failure 7
+  assert_output --partial "path-fail-stderr"
 }
 
 @test "web toolchain proxies: forward caller environment variables across SSH" {

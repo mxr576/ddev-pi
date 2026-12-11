@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import * as fs from "node:fs";
 import module from "node:module";
+import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -43,6 +45,43 @@ function createMockPi() {
     };
     webServiceCommandsExtension(pi);
     return handlers;
+}
+
+function createCtx() {
+    const notifications: Array<{ message: string; level: string }> = [];
+    return {
+        notifications,
+        ui: {
+            notify(message: string, level: string) {
+                notifications.push({ message, level });
+            },
+        },
+    };
+}
+
+async function withWebToolsFile(
+    content: string | null,
+    fn: () => Promise<void> | void
+): Promise<void> {
+    const prev = process.env.PI_WEB_TOOLS_FILE;
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-web-tools-unit-"));
+    const filePath = path.join(tempDir, "web-tools");
+
+    if (content !== null) {
+        fs.writeFileSync(filePath, content, "utf-8");
+    }
+
+    process.env.PI_WEB_TOOLS_FILE = filePath;
+    try {
+        await fn();
+    } finally {
+        if (prev === undefined) {
+            delete process.env.PI_WEB_TOOLS_FILE;
+        } else {
+            process.env.PI_WEB_TOOLS_FILE = prev;
+        }
+        fs.rmSync(tempDir, { recursive: true, force: true });
+    }
 }
 
 test("web-service-commands before_agent_start", async (t) => {
@@ -140,18 +179,6 @@ test("web-service-commands before_agent_start", async (t) => {
 });
 
 test("web-service-commands tool_call", async (t) => {
-    const createCtx = () => {
-        const notifications: Array<{ message: string; level: string }> = [];
-        return {
-            notifications,
-            ui: {
-                notify(message: string, level: string) {
-                    notifications.push({ message, level });
-                },
-            },
-        };
-    };
-
     await t.test("normalizes vendor/bin/ and ./ prefixes and notifies", async () => {
         const handlers = createMockPi();
         const toolCall = handlers["tool_call"]?.[0];
@@ -210,5 +237,142 @@ test("web-service-commands tool_call", async (t) => {
         };
         await toolCall(readEvent, ctx);
         assert.deepStrictEqual(ctx.notifications, []);
+    });
+});
+
+test("web-service-commands custom web-tools manifest", async (t) => {
+    await t.test("handles missing manifest file gracefully with only built-in tools", async () => {
+        await withWebToolsFile(null, async () => {
+            const handlers = createMockPi();
+            const beforeAgentStart = handlers["before_agent_start"][0];
+            const toolCall = handlers["tool_call"][0];
+
+            const sections: Record<string, string> = {};
+            await beforeAgentStart(
+                {
+                    type: "before_agent_start",
+                    messageType: "user",
+                    prompt: "Run tools",
+                    systemPrompt: "...",
+                    systemPromptOptions: { sections },
+                },
+                {}
+            );
+
+            assert.ok(sections.ddev_web_container.includes("`phpunit`"));
+            assert.ok(!sections.ddev_web_container.includes("`testrunner`"));
+
+            const ctx = createCtx();
+            const customEvent = {
+                type: "tool_call",
+                toolName: "bash",
+                input: { command: "testrunner --all" },
+            };
+            await toolCall(customEvent, ctx);
+            assert.strictEqual(customEvent.input.command, "testrunner --all");
+            assert.deepStrictEqual(ctx.notifications, []);
+        });
+    });
+
+    await t.test("parses manifest, ignores comments/blanks/invalid ids, deduplicates, and normalizes custom tools", async () => {
+        const manifest = [
+            "# Custom project web tools",
+            "  # Indented comment",
+            "",
+            "   ",
+            "  testrunner  ",
+            "pest",
+            "phpunit",
+            "testrunner",
+            "php-cs-fixer",
+            "bad tool",
+            "../evil",
+            "foo;bar",
+            "valid_tool-1",
+        ].join("\n");
+
+        await withWebToolsFile(manifest, async () => {
+            const handlers = createMockPi();
+            const beforeAgentStart = handlers["before_agent_start"][0];
+            const toolCall = handlers["tool_call"][0];
+
+            const sections: Record<string, string> = {};
+            await beforeAgentStart(
+                {
+                    type: "before_agent_start",
+                    messageType: "user",
+                    prompt: "Run custom tools",
+                    systemPrompt: "...",
+                    systemPromptOptions: { sections },
+                },
+                {}
+            );
+
+            const section = sections.ddev_web_container;
+            for (const expectedTool of ["`testrunner`", "`pest`", "`php-cs-fixer`", "`valid_tool-1`"]) {
+                assert.ok(section.includes(expectedTool), `expected section to include ${expectedTool}`);
+            }
+            for (const invalidEntry of ["bad tool", "../evil", "foo;bar"]) {
+                assert.ok(!section.includes(invalidEntry), `expected section to exclude ${invalidEntry}`);
+            }
+
+            // Deduplication: phpunit and testrunner must each appear only once
+            assert.strictEqual(section.match(/`phpunit`/g)?.length, 1);
+            assert.strictEqual(section.match(/`testrunner`/g)?.length, 1);
+
+            const cases = [
+                { input: "testrunner --all", expected: "testrunner --all", tool: "testrunner" },
+                { input: "./testrunner --all", expected: "testrunner --all", tool: "testrunner" },
+                { input: "vendor/bin/testrunner --all", expected: "testrunner --all", tool: "testrunner" },
+                { input: "./vendor/bin/testrunner --all", expected: "testrunner --all", tool: "testrunner" },
+                {
+                    input: 'FOO=1 BAR="two" ./vendor/bin/pest --filter=unit',
+                    expected: 'FOO=1 BAR="two" pest --filter=unit',
+                    tool: "pest",
+                },
+                {
+                    input: "vendor/bin/php-cs-fixer fix --dry-run",
+                    expected: "php-cs-fixer fix --dry-run",
+                    tool: "php-cs-fixer",
+                },
+                {
+                    input: "ENV_ONE=a valid_tool-1",
+                    expected: "ENV_ONE=a valid_tool-1",
+                    tool: "valid_tool-1",
+                },
+            ];
+
+            for (const c of cases) {
+                const ctx = createCtx();
+                const event = {
+                    type: "tool_call",
+                    toolName: "bash",
+                    input: { command: c.input },
+                };
+                await toolCall(event, ctx);
+                assert.strictEqual(event.input.command, c.expected);
+                assert.deepStrictEqual(ctx.notifications, [
+                    { message: `Routed to web container: ${c.tool}`, level: "info" },
+                ]);
+            }
+
+            // Ignores ssh web and non-bash tools even for custom tools
+            const sshCtx = createCtx();
+            const sshEvent = {
+                type: "tool_call",
+                toolName: "bash",
+                input: { command: "ssh web testrunner --all" },
+            };
+            await toolCall(sshEvent, sshCtx);
+            assert.strictEqual(sshEvent.input.command, "ssh web testrunner --all");
+            assert.deepStrictEqual(sshCtx.notifications, []);
+
+            const readCtx = createCtx();
+            await toolCall(
+                { type: "tool_call", toolName: "read", input: { path: "testrunner" } },
+                readCtx
+            );
+            assert.deepStrictEqual(readCtx.notifications, []);
+        });
     });
 });

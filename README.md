@@ -77,10 +77,15 @@ Default configurations are initialized in your project's `.pi/` directory during
 
 ## Extensibility
 
-This add-on provides several ways to customize the container environment, manage Pi extensions, and easily install AI skills:
+This add-on provides several ways to customize the container environment, register custom web container tools, manage Pi extensions, and easily install AI skills:
 
-- To extend or customize the container environment and DDEV hooks, see the [Extensibility document](docs/extensions.md).
-- To easily install, manage, and configure AI skills, see the [AI Skills document](docs/skills.md).
+- **Web Toolchain & Custom Tools:** Standard web development tools (`php`, `composer`, `drush`, `phpunit`, `phpstan`, `phpcs`, `phpcbf`, `behat`, `yarn`, and `npm`) automatically proxy over SSH to the DDEV `web` container via `ddev-web-proxy`, resolving `vendor/bin/<tool>` when present or falling back to `$PATH` in `web`. You can declaratively register project-specific tools (such as `pest` or `rector`) without modifying addon-managed files:
+  1. List tool names in `.ddev/pi/web-tools` (one per line; `#` comments allowed, commit to VCS).
+  2. Symlink each tool to `/usr/local/bin/ddev-web-proxy` in `${HOME}/.local/bin` via an `.ddev/pi/entrypoint.d/` hook (no image rebuild required).
+  3. Provision the binary in `web` via Composer (`vendor/bin/`), DDEV `hooks.post-start`, or `.ddev/web-build/Dockerfile`.
+  See [Registering Custom Web Tools](docs/extensions.md#registering-custom-web-tools) for full details and examples.
+- **Container & Agent Extensions:** To extend or customize the container environment, DDEV hooks (`build.d/`, `bashrc.d/`, `entrypoint.d/`), and Pi extensions, see the [Extensibility document](docs/extensions.md).
+- **AI Skills:** To easily install, manage, and configure AI skills, see the [AI Skills document](docs/skills.md).
 
 ## Experimental Host Clipboard Integration
 

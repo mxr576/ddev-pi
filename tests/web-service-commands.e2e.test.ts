@@ -72,6 +72,41 @@ async function withTempAgentDir<T>(
     }
 }
 
+function runPiPrompt(
+    prompt: string,
+    options: {
+        env: NodeJS.ProcessEnv;
+        sessionDir?: string;
+        continueSession?: boolean;
+        systemPrompt?: string;
+    }
+) {
+    const args = ["-p"];
+    if (options.continueSession) {
+        args.push("-c");
+    }
+    if (options.sessionDir) {
+        args.push("--session-dir", options.sessionDir);
+    } else {
+        args.push("--no-session");
+    }
+    args.push(
+        "--no-tools",
+        "--no-extensions",
+        "-e",
+        EXTENSION_PATH,
+        "--provider",
+        "mock-provider",
+        "--model",
+        "mock-model"
+    );
+    if (options.systemPrompt) {
+        args.push("--system-prompt", options.systemPrompt);
+    }
+    args.push(prompt);
+    return runCommand("pi", args, { env: options.env });
+}
+
 function getSystemPromptText(body: any): string {
     return (body.messages || [])
         .filter((m: any) => m.role === "system")
@@ -151,66 +186,13 @@ test("Mock LLM E2E: injects <ddev_web_container> section and keeps system prompt
                 const sessionDir = path.join(tempAgentDir, "sessions");
 
                 // 1. Default system prompt — Turn 1
-                await runCommand(
-                    "pi",
-                    [
-                        "-p",
-                        "--session-dir",
-                        sessionDir,
-                        "--no-tools",
-                        "--no-extensions",
-                        "-e",
-                        EXTENSION_PATH,
-                        "--provider",
-                        "mock-provider",
-                        "--model",
-                        "mock-model",
-                        "Reply with ok.",
-                    ],
-                    { env }
-                );
+                await runPiPrompt("Reply with ok.", { env, sessionDir });
 
                 // 2. Default system prompt — Turn 2 (continue session)
-                await runCommand(
-                    "pi",
-                    [
-                        "-p",
-                        "-c",
-                        "--session-dir",
-                        sessionDir,
-                        "--no-tools",
-                        "--no-extensions",
-                        "-e",
-                        EXTENSION_PATH,
-                        "--provider",
-                        "mock-provider",
-                        "--model",
-                        "mock-model",
-                        "Reply with ok again.",
-                    ],
-                    { env }
-                );
+                await runPiPrompt("Reply with ok again.", { env, sessionDir, continueSession: true });
 
                 // 3. Custom system prompt (--system-prompt)
-                await runCommand(
-                    "pi",
-                    [
-                        "-p",
-                        "--no-session",
-                        "--no-tools",
-                        "--no-extensions",
-                        "-e",
-                        EXTENSION_PATH,
-                        "--provider",
-                        "mock-provider",
-                        "--model",
-                        "mock-model",
-                        "--system-prompt",
-                        "Custom system prompt.",
-                        "Reply with ok.",
-                    ],
-                    { env }
-                );
+                await runPiPrompt("Reply with ok.", { env, systemPrompt: "Custom system prompt." });
 
                 assert.equal(capturedBodies.length, 3, "Expected three /chat/completions requests");
 
@@ -243,6 +225,70 @@ test("Mock LLM E2E: injects <ddev_web_container> section and keeps system prompt
             }
         );
     } finally {
+        server.close();
+    }
+});
+
+test("Mock LLM E2E: loads custom tools from PI_WEB_TOOLS_FILE and keeps prompt stable across turns", async () => {
+    const { capturedBodies, server } = startMockChatServer();
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    assert.ok(address && typeof address === "object");
+    const mockBaseUrl = `http://127.0.0.1:${address.port}/v1`;
+
+    const manifestDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-web-tools-e2e-"));
+    const manifestPath = path.join(manifestDir, "web-tools");
+    fs.writeFileSync(
+        manifestPath,
+        "# Custom tools\n\n  testrunner  \npest\nphpunit\ninvalid tool!\n",
+        "utf-8"
+    );
+
+    try {
+        await withTempAgentDir(
+            {
+                "mock-provider": {
+                    baseUrl: mockBaseUrl,
+                    api: "openai-completions",
+                    apiKey: "sk-mock",
+                    models: [{ id: "mock-model" }],
+                },
+            },
+            async (env, tempAgentDir) => {
+                const sessionDir = path.join(tempAgentDir, "sessions");
+                const customEnv = { ...env, PI_WEB_TOOLS_FILE: manifestPath };
+
+                await runPiPrompt("Reply with ok.", { env: customEnv, sessionDir });
+
+                await runPiPrompt("Reply with ok again.", {
+                    env: customEnv,
+                    sessionDir,
+                    continueSession: true,
+                });
+
+                assert.equal(capturedBodies.length, 2, "Expected two /chat/completions requests");
+
+                const turn1System = getSystemPromptText(capturedBodies[0]);
+                const turn2System = getSystemPromptText(capturedBodies[1]);
+
+                assert.ok(turn1System.includes("`testrunner`"), "expected `testrunner` in system prompt");
+                assert.ok(turn1System.includes("`pest`"), "expected `pest` in system prompt");
+                assert.ok(!turn1System.includes("invalid tool!"), "expected invalid identifier to be ignored");
+                assert.equal(
+                    turn1System.match(/`phpunit`/g)?.length,
+                    1,
+                    "expected duplicate `phpunit` to be deduplicated"
+                );
+                assert.equal(
+                    turn2System,
+                    turn1System,
+                    "Expected system prompt on turn 2 to be byte-for-byte identical to turn 1"
+                );
+            }
+        );
+    } finally {
+        fs.rmSync(manifestDir, { recursive: true, force: true });
         server.close();
     }
 });

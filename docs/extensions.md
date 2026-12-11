@@ -107,11 +107,59 @@ myaddon-review.ts
 
 ## Web Container Toolchain Proxies (`npm`, `yarn`, `php`, etc.)
 
-To allow the Pi agent to build, test, and interact with your web application, standard CLI development tools (`php`, `composer`, `drush`, `phpunit`, `phpstan`, `phpcs`, `phpcbf`, `behat`, `yarn`, and `npm`) in the Pi container are configured as proxy shims in `/usr/local/bin/`. These shims forward invocations over a secure SSH bridge to execute directly inside the DDEV `web` container.
+To allow the Pi agent to build, test, and interact with your web application, standard CLI development tools (`php`, `composer`, `drush`, `phpunit`, `phpstan`, `phpcs`, `phpcbf`, `behat`, `yarn`, and `npm`) in the Pi container are configured as proxy shims in `/usr/local/bin/` pointing to `/usr/local/bin/ddev-web-proxy`. These shims forward invocations over a secure SSH bridge to execute directly inside the DDEV `web` container.
+
+`ddev-web-proxy` resolves binaries generically: if `vendor/bin/<tool>` exists in the target working directory inside `web`, it executes `vendor/bin/<tool>`; otherwise it falls back to `<tool>` on the `web` container's `$PATH`. You can extend this built-in set declaratively for project-specific tools without modifying addon-managed files (see [Registering Custom Web Tools](#registering-custom-web-tools)).
+
+### Registering Custom Web Tools
+
+You can declaratively register additional project-specific tools (such as `pest`, `rector`, or custom test runners) to execute in the `web` container without modifying addon-managed files:
+
+1. **Declare tools in `.ddev/pi/web-tools` (commit to VCS):**
+
+   Create `.ddev/pi/web-tools` with one tool name per line. Blank lines and `#` comments are ignored, and leading/trailing whitespace is trimmed. Tool names must match `^[a-zA-Z0-9_-]+$` (alphanumeric characters, dashes, and underscores). Duplicates with built-in tools are ignored.
+
+   ```text
+   # Project-specific web container tools
+   pest
+   rector
+   ```
+
+   At Pi session startup, the `web-service-commands` agent extension reads `.ddev/pi/web-tools`, appends the declared tools to the agent's system prompt, and normalizes `vendor/bin/<tool>`, `./vendor/bin/<tool>`, or `./<tool>` invocations to `<tool>`. Commit `.ddev/pi/web-tools` to VCS so it is shared across your team and preserved across `ddev add-on get` updates.
+
+2. **Create forwarding shims in the `pi` container:**
+
+   - **Runtime via `.ddev/pi/entrypoint.d/` (recommended, no rebuild):**
+     Create an executable `.sh` hook in `.ddev/pi/entrypoint.d/` (e.g. `50-web-tools.sh`) that symlinks each tool into `${HOME}/.local/bin` (which is on `PATH` and writable by the `pi` user):
+     ```bash
+     #!/usr/bin/env bash
+     mkdir -p "${HOME}/.local/bin"
+     ln -sf /usr/local/bin/ddev-web-proxy "${HOME}/.local/bin/pest"
+     ln -sf /usr/local/bin/ddev-web-proxy "${HOME}/.local/bin/rector"
+     ```
+     Make it executable (`chmod +x .ddev/pi/entrypoint.d/50-web-tools.sh`) and apply with `ddev restart && ddev start --profiles=pi`.
+
+   - **Build-time alternative via `.ddev/pi/build.d/`:**
+     If you prefer baking shims into the `pi` image, place a `.sh` script in `.ddev/pi/build.d/` (which runs as `root` during image build):
+     ```bash
+     #!/usr/bin/env bash
+     ln -sf /usr/local/bin/ddev-web-proxy /usr/local/bin/pest
+     ln -sf /usr/local/bin/ddev-web-proxy /usr/local/bin/rector
+     ```
+     Apply with `ddev debug rebuild -s pi && ddev restart && ddev start --profiles=pi`.
+
+3. **Provision the binary in the `web` container:**
+
+   Binary installation inside `web` is decoupled from `pi`. Provision your tools using any standard DDEV mechanism:
+   - **Composer (`vendor/bin/<tool>`):** Installed in the shared `/var/www/html/vendor/bin/` directory.
+   - **DDEV `hooks.post-start`:** Configured in `.ddev/config.yaml` to install or link tools on startup.
+   - **Custom web Dockerfile (`.ddev/web-build/Dockerfile`):** Baked into the `web` container image.
+
+   When a shim is invoked, `ddev-web-proxy` checks whether `vendor/bin/<tool>` exists in the target working directory inside `web` and runs it if present; otherwise it falls back to resolving `<tool>` on the `web` container's `$PATH`. Stdout, stderr, exit codes, working directory, and caller environment overrides are preserved automatically (see [Environment variable forwarding](#environment-variable-forwarding)).
 
 ### Important for addon authors
 
-Because `/usr/local/bin` takes precedence over `/usr/bin` in `$PATH`:
+Because `/home/pi/.local/bin` (used by `entrypoint.d/` custom shims) and `/usr/local/bin` (used by built-in shims) both take precedence over `/usr/bin` in `$PATH`:
 - **Running plain `npm` or `yarn` executes inside the `web` container** under the `ddev` user.
 - Any attempt to access or create `/home/pi` paths via plain `npm` in the `web` container will fail with `EACCES: permission denied, mkdir '/home/pi'`.
 
